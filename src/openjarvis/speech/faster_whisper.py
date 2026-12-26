@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+from inspect import signature
 from typing import List, Optional
 
 from openjarvis.core.registry import SpeechRegistry
@@ -28,6 +29,7 @@ class FasterWhisperBackend(SpeechBackend):
     """Local speech-to-text using Faster-Whisper (CTranslate2)."""
 
     backend_id = "faster-whisper"
+    supports_hotwords = True
 
     def __init__(
         self,
@@ -101,6 +103,7 @@ class FasterWhisperBackend(SpeechBackend):
         *,
         format: str = "wav",
         language: Optional[str] = None,
+        hotwords: Optional[str] = None,
     ) -> TranscriptionResult:
         """Transcribe audio bytes using Faster-Whisper."""
         try:
@@ -116,12 +119,52 @@ class FasterWhisperBackend(SpeechBackend):
                 with tmp:
                     tmp.write(audio)
 
-                kwargs = {}
-                if language:
-                    kwargs["language"] = language
+                def transcribe_file(model):
+                    kwargs: dict = {}
+                    if language:
+                        kwargs["language"] = language
+                    # Older Faster-Whisper releases lack this keyword.
+                    if (
+                        hotwords
+                        and "hotwords" in signature(model.transcribe).parameters
+                    ):
+                        # Hints can hallucinate words in noise; pair with VAD (#1301).
+                        kwargs["hotwords"] = hotwords
+                        kwargs["vad_filter"] = True
+                    segments_iter, info = model.transcribe(tmp.name, **kwargs)
+                    # The iterator is lazy: CUDA errors can occur during iteration.
+                    return list(segments_iter), info
 
-                segments_iter, info = model.transcribe(tmp.name, **kwargs)
-                segments_list = list(segments_iter)
+                try:
+                    segments_list, info = transcribe_file(model)
+                except RuntimeError as exc:
+                    message = str(exc).lower()
+                    missing_cuda_library = any(
+                        lib in message for lib in ("cublas", "cudnn", "cudart")
+                    ) and any(
+                        reason in message
+                        for reason in (
+                            "not found",
+                            "cannot be loaded",
+                            "could not load",
+                            "failed to load",
+                        )
+                    )
+                    if self._device != "auto" or not missing_cuda_library:
+                        raise
+                    logger.warning(
+                        "CUDA library unavailable for Faster-Whisper; "
+                        "falling back to CPU (int8): %s",
+                        exc,
+                    )
+                    # Cache the working CPU backend rather than failing on CUDA
+                    # for every recording. Explicit device choices are respected.
+                    self._model = WhisperModel(
+                        self._model_size, device="cpu", compute_type="int8"
+                    )
+                    self._device = "cpu"
+                    self._compute_type = "int8"
+                    segments_list, info = transcribe_file(self._model)
             finally:
                 try:
                     os.unlink(tmp.name)
