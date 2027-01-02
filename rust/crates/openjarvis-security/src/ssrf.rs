@@ -2,7 +2,7 @@
 
 use once_cell::sync::Lazy;
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 
 static BLOCKED_HOSTS: Lazy<HashSet<&'static str>> = Lazy::new(|| {
     HashSet::from([
@@ -19,6 +19,31 @@ static BLOCKED_HOSTS: Lazy<HashSet<&'static str>> = Lazy::new(|| {
 fn embedded_ipv4(v6: &Ipv6Addr) -> Option<Ipv4Addr> {
     if let Some(v4) = v6.to_ipv4_mapped() {
         return Some(v4);
+    }
+    let seg = v6.segments();
+    // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052): IPv4 in the last 32 bits.
+    if seg[0] == 0x0064
+        && seg[1] == 0xff9b
+        && seg[2] == 0
+        && seg[3] == 0
+        && seg[4] == 0
+        && seg[5] == 0
+    {
+        return Some(Ipv4Addr::new(
+            (seg[6] >> 8) as u8,
+            (seg[6] & 0xff) as u8,
+            (seg[7] >> 8) as u8,
+            (seg[7] & 0xff) as u8,
+        ));
+    }
+    // 6to4 2002::/16 (RFC 3056): IPv4 in bits 16-47.
+    if seg[0] == 0x2002 {
+        return Some(Ipv4Addr::new(
+            (seg[1] >> 8) as u8,
+            (seg[1] & 0xff) as u8,
+            (seg[2] >> 8) as u8,
+            (seg[2] & 0xff) as u8,
+        ));
     }
     // IPv4-compatible (::a.b.c.d) — RFC 4291 deprecated but still parseable.
     // Excludes `::` and `::1` which must be classified as IPv6.
@@ -56,6 +81,17 @@ pub fn is_private_ip(ip: &IpAddr) -> bool {
                 || v4.is_multicast()
                 // 0.0.0.0/8 — current network, routes to localhost on Linux
                 || v4.octets()[0] == 0
+                // 100.64.0.0/10 — shared address space (CGNAT). Alibaba's
+                // metadata service (100.100.100.200) lives here.
+                || is_in_cidr_v4(v4, Ipv4Addr::new(100, 64, 0, 0), 10)
+                // 192.0.0.0/24 — IETF protocol assignments
+                || (is_in_cidr_v4(v4, Ipv4Addr::new(192, 0, 0, 0), 24)
+                    && v4.octets() != [192, 0, 0, 9]
+                    && v4.octets() != [192, 0, 0, 10])
+                // 198.18.0.0/15 — benchmarking
+                || is_in_cidr_v4(v4, Ipv4Addr::new(198, 18, 0, 0), 15)
+                // 240.0.0.0/4 — reserved (includes 255.255.255.255)
+                || is_in_cidr_v4(v4, Ipv4Addr::new(240, 0, 0, 0), 4)
         }
         IpAddr::V6(v6) => {
             // IPv4-mapped (`::ffff:a.b.c.d`) and IPv4-compatible (`::a.b.c.d`)
@@ -70,6 +106,10 @@ pub fn is_private_ip(ip: &IpAddr) -> bool {
                 || v6.is_multicast()
                 || is_ula_v6(v6)
                 || is_link_local_v6(v6)
+                // RFC 8215 local-use translation prefix is not global space.
+                || (v6.segments()[0] == 0x64
+                    && v6.segments()[1] == 0xff9b
+                    && v6.segments()[2] == 1)
         }
     }
 }
@@ -96,10 +136,13 @@ fn is_link_local_v6(addr: &Ipv6Addr) -> bool {
 /// Check a URL for SSRF vulnerabilities.
 /// Returns an error message or None if safe.
 pub fn check_ssrf(url_str: &str) -> Option<String> {
-    let parsed = match url::Url::parse(url_str) {
-        Ok(u) => u,
-        Err(_) => return Some("Invalid URL".into()),
-    };
+    validated_destination(url_str).err()
+}
+
+/// Parse a destination and return only addresses cleared for that URL.
+/// A transport must use these addresses for the connection it opens.
+pub fn validated_destination(url_str: &str) -> Result<(url::Url, Vec<SocketAddr>), String> {
+    let parsed = url::Url::parse(url_str).map_err(|_| "Invalid URL".to_owned())?;
 
     // Use the typed `Host` enum rather than `host_str()`. `host_str()` returns
     // IPv6 addresses with brackets and in canonicalized hex form (e.g.
@@ -107,7 +150,7 @@ pub fn check_ssrf(url_str: &str) -> Option<String> {
     // `BLOCKED_HOSTS` lookup can match against.
     let host = match parsed.host() {
         Some(h) => h,
-        None => return Some("No hostname in URL".into()),
+        None => return Err("No hostname in URL".into()),
     };
 
     let literal_ip: Option<IpAddr> = match &host {
@@ -116,9 +159,7 @@ pub fn check_ssrf(url_str: &str) -> Option<String> {
             // Normalize IPv4-mapped / IPv4-compatible IPv6 to embedded IPv4
             // so the `BLOCKED_HOSTS` and private-range checks below catch
             // them. This is the core SSRF fix.
-            embedded_ipv4(v6)
-                .map(IpAddr::V4)
-                .unwrap_or(IpAddr::V6(*v6)),
+            embedded_ipv4(v6).map(IpAddr::V4).unwrap_or(IpAddr::V6(*v6)),
         ),
         url::Host::Domain(_) => None,
     };
@@ -134,34 +175,37 @@ pub fn check_ssrf(url_str: &str) -> Option<String> {
     };
 
     if BLOCKED_HOSTS.contains(canonical_host.as_str()) {
-        return Some(format!(
+        return Err(format!(
             "Blocked host: {canonical_host} (cloud metadata endpoint)"
         ));
     }
 
-    if let Some(ip) = literal_ip {
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let addresses = if let Some(ip) = literal_ip {
         if is_private_ip(&ip) {
-            return Some(format!("URL resolves to private IP: {ip}"));
+            return Err(format!("URL resolves to private IP: {ip}"));
         }
-        return None;
-    }
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        checked_answers((canonical_host.as_str(), port).to_socket_addrs())?
+    };
+    Ok((parsed, addresses))
+}
 
-    // Domain hostname — fall through to DNS resolution.
-    let port = parsed.port().unwrap_or(match parsed.scheme() {
-        "https" => 443,
-        _ => 80,
-    });
-
-    let addr_str = format!("{canonical_host}:{port}");
-    if let Ok(addrs) = addr_str.to_socket_addrs() {
-        for addr in addrs {
-            if is_private_ip(&addr.ip()) {
-                return Some(format!("URL resolves to private IP: {}", addr.ip()));
-            }
+fn checked_answers(
+    lookup: std::io::Result<impl Iterator<Item = SocketAddr>>,
+) -> Result<Vec<SocketAddr>, String> {
+    let mut addresses = Vec::new();
+    for addr in lookup.map_err(|_| "Could not resolve host".to_owned())? {
+        if is_private_ip(&addr.ip()) {
+            return Err(format!("URL resolves to private IP: {}", addr.ip()));
         }
+        addresses.push(addr);
     }
-
-    None
+    if addresses.is_empty() {
+        return Err("No addresses returned for host".into());
+    }
+    Ok(addresses)
 }
 
 #[cfg(test)]
@@ -169,11 +213,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rejects_missing_or_mixed_dns_answers() {
+        let failure: std::io::Result<std::vec::IntoIter<SocketAddr>> =
+            Err(std::io::Error::other("resolver unavailable"));
+        assert!(checked_answers(failure).is_err());
+        assert!(checked_answers(Ok(std::iter::empty())).is_err());
+        let public: SocketAddr = "8.8.8.8:443".parse().unwrap();
+        let private: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        assert!(checked_answers(Ok([public, private].into_iter())).is_err());
+        assert_eq!(checked_answers(Ok([public].into_iter())).unwrap(), [public]);
+    }
+
+    #[test]
     fn test_private_ip_detection() {
         assert!(is_private_ip(&IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
         assert!(is_private_ip(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
         assert!(is_private_ip(&IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1))));
         assert!(is_private_ip(&IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    }
+
+    #[test]
+    fn test_cgnat_and_reserved_ranges_are_private() {
+        for (a, b, c, d) in [
+            (100, 100, 100, 200),
+            (100, 64, 0, 1),
+            (100, 127, 255, 255),
+            (198, 18, 0, 1),
+            (192, 0, 0, 192),
+            (240, 0, 0, 1),
+        ] {
+            assert!(is_private_ip(&IpAddr::V4(Ipv4Addr::new(a, b, c, d))));
+        }
+        assert!(!is_private_ip(&IpAddr::V4(Ipv4Addr::new(100, 128, 0, 1))));
+        assert!(!is_private_ip(&IpAddr::V4(Ipv4Addr::new(198, 20, 0, 1))));
+        // Globally reachable PCP and TURN anycast exceptions in 192.0.0/24.
+        assert!(!is_private_ip(&IpAddr::V4(Ipv4Addr::new(192, 0, 0, 9))));
+        assert!(!is_private_ip(&IpAddr::V4(Ipv4Addr::new(192, 0, 0, 10))));
+    }
+
+    #[test]
+    fn test_nat64_and_6to4_use_embedded_ipv4() {
+        let nat64_loopback: Ipv6Addr = "64:ff9b::7f00:1".parse().unwrap();
+        let nat64_public: Ipv6Addr = "64:ff9b::808:808".parse().unwrap();
+        let sixtofour_loopback: Ipv6Addr = "2002:7f00:1::1".parse().unwrap();
+        let sixtofour_public: Ipv6Addr = "2002:808:808::1".parse().unwrap();
+        assert!(is_private_ip(&IpAddr::V6(nat64_loopback)));
+        assert!(!is_private_ip(&IpAddr::V6(nat64_public)));
+        assert!(is_private_ip(&IpAddr::V6(sixtofour_loopback)));
+        assert!(!is_private_ip(&IpAddr::V6(sixtofour_public)));
+    }
+
+    #[test]
+    fn test_local_use_nat64_prefix_is_blocked() {
+        for address in [
+            "64:ff9b:1::",
+            "64:ff9b:1::7f00:1",
+            "64:ff9b:1:ffff:ffff:ffff:ffff:ffff",
+        ] {
+            assert!(is_private_ip(&address.parse().unwrap()));
+        }
+        assert!(!is_private_ip(&"64:ff9b:2::1".parse().unwrap()));
     }
 
     #[test]
@@ -265,7 +364,10 @@ mod tests {
     #[test]
     fn test_check_ssrf_allows_ipv4_mapped_public() {
         let result = check_ssrf("http://[::ffff:8.8.8.8]/");
-        assert!(result.is_none(), "public IP wrapped as IPv6 must be allowed");
+        assert!(
+            result.is_none(),
+            "public IP wrapped as IPv6 must be allowed"
+        );
     }
 
     #[test]
@@ -273,7 +375,10 @@ mod tests {
         // ::ffff:100.100.100.200 — Alibaba metadata; not in any private CIDR,
         // so must be caught by `BLOCKED_HOSTS` lookup on the normalized IPv4.
         let result = check_ssrf("http://[::ffff:100.100.100.200]/");
-        assert!(result.is_some(), "Alibaba metadata via mapped form must be blocked");
+        assert!(
+            result.is_some(),
+            "Alibaba metadata via mapped form must be blocked"
+        );
         assert!(result.unwrap().contains("Blocked host"));
     }
 

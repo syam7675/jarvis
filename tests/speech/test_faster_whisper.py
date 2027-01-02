@@ -183,3 +183,132 @@ def test_faster_whisper_supported_formats():
         assert "wav" in formats
         assert "mp3" in formats
         assert "webm" in formats
+
+
+def _mock_model():
+    model = MagicMock()
+    info = MagicMock(language="en", language_probability=0.9, duration=1.0)
+    model.transcribe.return_value = ([], info)
+    return model
+
+
+def test_faster_whisper_hotwords_enable_vad_filter():
+    """A vocabulary hint is forwarded, always together with the VAD filter.
+
+    Hotwords alone can make Whisper "hear" the hinted word in noise (#1301).
+    """
+    model = _mock_model()
+    response = model.transcribe.return_value
+    calls = []
+
+    def transcribe(path, *, hotwords=None, vad_filter=False):
+        calls.append((hotwords, vad_filter))
+        return response
+
+    model.transcribe = transcribe
+    with patch("openjarvis.speech.faster_whisper.WhisperModel", return_value=model):
+        backend = FasterWhisperBackend(model_size="base", device="cpu")
+        backend.transcribe(b"audio", hotwords="Jarvis")
+
+    assert calls == [("Jarvis", True)]
+
+
+def test_faster_whisper_older_model_accepts_audio_without_unsupported_hint():
+    model = _mock_model()
+    response = model.transcribe.return_value
+    calls = []
+
+    def transcribe(path, *, language=None):
+        calls.append(language)
+        return response
+
+    model.transcribe = transcribe
+    with patch("openjarvis.speech.faster_whisper.WhisperModel", return_value=model):
+        backend = FasterWhisperBackend(model_size="base", device="cpu")
+        result = backend.transcribe(b"audio", language="en", hotwords="Jarvis")
+
+    assert calls == ["en"]
+    assert result.language == "en"
+
+
+def test_faster_whisper_without_hotwords_keeps_defaults():
+    model = _mock_model()
+    with patch("openjarvis.speech.faster_whisper.WhisperModel", return_value=model):
+        backend = FasterWhisperBackend(model_size="base", device="cpu")
+        backend.transcribe(b"audio", language="en")
+
+    assert model.transcribe.call_args.kwargs == {"language": "en"}
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_faster_whisper_auto_retries_missing_cuda_library_on_cpu(lazy):
+    """Retry even if the GPU error occurs while consuming lazy segments."""
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    gpu, cpu = _mock_model(), _mock_model()
+    error = RuntimeError("Library cublas64_12.dll is not found or cannot be loaded")
+    paths = []
+
+    def transcribe_gpu(path, *, language=None, hotwords=None, vad_filter=False):
+        paths.append(path)
+        if not lazy:
+            raise error
+
+        def segments():
+            yield SimpleNamespace(text=" partial", start=0.0, end=0.5)
+            raise error
+
+        return segments(), gpu.transcribe_info
+
+    gpu.transcribe = transcribe_gpu
+    cpu_info = SimpleNamespace(language="en", language_probability=0.9, duration=1.0)
+
+    def transcribe_cpu(path, *, language=None, hotwords=None, vad_filter=False):
+        paths.append(path)
+        assert Path(path).read_bytes() == b"audio"
+        assert (language, hotwords, vad_filter) == ("en", "Jarvis", True)
+        return [SimpleNamespace(text=" complete", start=0.0, end=1.0)], cpu_info
+
+    cpu.transcribe = transcribe_cpu
+    with (
+        patch(
+            "openjarvis.speech.faster_whisper.WhisperModel", side_effect=[gpu, cpu]
+        ) as loader,
+        patch("openjarvis.speech.faster_whisper.ctranslate2", new=None),
+    ):
+        backend = FasterWhisperBackend()
+        result = backend.transcribe(b"audio", language="en", hotwords="Jarvis")
+        # Subsequent requests reuse the working CPU model instead of retrying CUDA.
+        again = backend.transcribe(b"audio", language="en", hotwords="Jarvis")
+
+    assert result.text == again.text == "complete"
+    assert result.language == "en"
+    assert result.segments[0].text == "complete"
+    assert backend.last_error() is None
+    assert paths[0] == paths[1]
+    assert not any(Path(path).exists() for path in paths)
+    assert loader.call_args_list == [
+        (("base",), {"device": "auto", "compute_type": "float16"}),
+        (("base",), {"device": "cpu", "compute_type": "int8"}),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("device", "message"),
+    [
+        ("auto", "decode failed"),
+        ("cuda", "Library cublas64_12.dll is not found or cannot be loaded"),
+    ],
+)
+def test_faster_whisper_does_not_retry_other_errors_or_explicit_cuda(device, message):
+    model = _mock_model()
+    model.transcribe.side_effect = RuntimeError(message)
+    with patch(
+        "openjarvis.speech.faster_whisper.WhisperModel", return_value=model
+    ) as loader:
+        backend = FasterWhisperBackend(device=device)
+        with pytest.raises(RuntimeError, match=message):
+            backend.transcribe(b"audio")
+    assert loader.call_count == 1
+    assert backend.last_error() == message
